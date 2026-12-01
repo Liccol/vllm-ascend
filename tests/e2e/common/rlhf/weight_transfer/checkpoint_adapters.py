@@ -8,6 +8,37 @@ from typing import Any
 import regex as re
 import torch
 
+
+def glm53_flash_meta_model(config):
+    """Build only the checkpoint schema, without registering an inference model."""
+    from transformers import Glm5NextTextModel
+
+    model = torch.nn.Module()
+    model.model = Glm5NextTextModel(config)
+    model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+    return model
+
+
+def glm53_flash_checkpoint_name(name: str) -> str:
+    for source, target in (
+        (".attn_hc.", ".hc_attn_"),
+        (".ffn_hc.", ".hc_ffn_"),
+        (".forget_gate.", "."),
+    ):
+        name = name.replace(source, target)
+    return name
+
+
+def expand_glm53_flash_params(name: str, shape: tuple[int, ...]) -> list[tuple[str, tuple[int, ...]]]:
+    if name.endswith(".self_attn.conv1d.weight"):
+        projections = ("q", "k", "v")
+        assert shape[0] % len(projections) == 0, f"{name}: invalid fused convolution shape {shape}"
+        shard_shape = (shape[0] // len(projections), *shape[1:])
+        prefix = name.removesuffix("conv1d.weight")
+        return [(f"{prefix}{projection}_conv1d.weight", shard_shape) for projection in projections]
+    return expand_fused_expert_params(name, shape)
+
+
 _DSV4_SELF_ATTN_RENAMES = (
     # Descriptive HF names -> the compact names the checkpoint/loader expect.
     ("self_attn.compressor.position_bias", "self_attn.compressor.ape"),

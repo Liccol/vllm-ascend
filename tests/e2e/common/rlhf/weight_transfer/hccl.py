@@ -31,18 +31,18 @@ from tests.e2e.common.rlhf.common import (
 )
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
-    UPDATE_ROUNDS,
+    assert_weight_update_matches_reference,
     draft_serve_args,
     generation_signature,
     parameter_addresses,
     parameter_digests,
-    reference_signature,
     snapshot_weight_update_models,
     weight_transfer_servers,
+    weight_update_seeds,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
-    FixedRandomWeightSource,
     fixed_startup_checkpoint,
+    make_draft_weight_sources,
     make_weight_source,
     packed_buffer_size_for,
 )
@@ -70,43 +70,23 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
 
-    seed_a = source.seed
-    seeds = (seed_a,) * UPDATE_ROUNDS
-    references = {}
-    if reload_mode == "direct":
-        seed_b = seed_a + 1
-        seeds = (seed_a, seed_b, seed_a)
-        source.seed = seed_b
-        references[seed_b] = reference_signature(
-            source,
-            case,
-            payload_seed=seed_b,
-            port=get_open_port(),
-            tensor_parallel_size=INFERENCE_WORLD_SIZE,
-            device_index=INFERENCE_DEVICE_INDEX,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            env_dict=env_dict,
-        )
-        source.seed = seed_a
-
+    seeds = weight_update_seeds(source.seed, reload_mode)
     with weight_transfer_servers(
         source,
         case,
+        seeds=seeds,
         backend="hccl",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-    ) as (server, reference, dummy_signature):
-        references[seed_a] = reference
-        assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
-        if reload_mode == "direct":
-            assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
+    ) as (server, references):
         client = server.get_client()
 
         engine = create_hccl_trainer(
             HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
+        signatures = []
         try:
             for update_round, seed in enumerate(seeds, start=1):
                 source.seed = seed
@@ -114,14 +94,12 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 post_control(server, "pause")
                 engine.send_weights()
                 post_control(server, "resume")
-                signature = generation_signature(
-                    client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
-                )
-                assert signature == references[seed], (
-                    f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
+                signatures.append(
+                    generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
                 )
         finally:
             engine.shutdown()
+    assert_weight_update_matches_reference(references, signatures, case, seeds=seeds)
 
 
 class WeightUpdateClient(HTTPVLLMWeightSyncClient):
@@ -231,14 +209,14 @@ def run_draft_hccl_weight_transfer(
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     torch.npu.set_device(TRAINER_DEVICE_INDEX)
     device = torch.device("npu", TRAINER_DEVICE_INDEX)
-    case, draft_case = speculative_case.target, speculative_case.draft
+    case = speculative_case.target
     # Prepare tokenizer files before the server loads from its offline cache.
     if envs.VLLM_USE_MODELSCOPE:
         snapshot_download(case.model, allow_file_pattern=["*.json"], local_files_only=False)
-    initial_source = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=0)
-    first_draft_updated = FixedRandomWeightSource(case, device, seed=0, draft_case=draft_case, draft_seed=1)
-    target_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=1)
-    second_draft_updated = FixedRandomWeightSource(case, device, seed=1, draft_case=draft_case, draft_seed=2)
+    initial_source = make_draft_weight_sources(speculative_case, device, target_seed=0, draft_seed=0)
+    first_draft_updated = make_draft_weight_sources(speculative_case, device, target_seed=0, draft_seed=1)
+    target_updated = make_draft_weight_sources(speculative_case, device, target_seed=1, draft_seed=1)
+    second_draft_updated = make_draft_weight_sources(speculative_case, device, target_seed=1, draft_seed=2)
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -285,9 +263,7 @@ def run_draft_hccl_weight_transfer(
         ) as server,
     ):
         sync_client = WeightUpdateClient(server.url_root)
-        assert first_draft_updated.draft_source is not None
-        assert second_draft_updated.draft_source is not None
-        engine = create_hccl_trainer(sync_client, first_draft_updated.draft_source, packed, target_updated)
+        engine = create_hccl_trainer(sync_client, first_draft_updated.draft, packed, target_updated.target)
         graph_capture_started = False
         try:
             # Exercise startup-captured graphs before recording storage baselines.
@@ -317,9 +293,9 @@ def run_draft_hccl_weight_transfer(
             )
 
             updates = (
-                ("draft", first_draft_updated.draft_source, "draft-1"),
-                ("target", target_updated, "target"),
-                ("draft", second_draft_updated.draft_source, "draft-2"),
+                ("draft", first_draft_updated.draft, "draft-1"),
+                ("target", target_updated.target, "target"),
+                ("draft", second_draft_updated.draft, "draft-2"),
             )
             for update_round, (role, source, reference_name) in enumerate(updates, start=1):
                 print(f"[trainer] {speculative_case.id}: {role} update round={update_round}", flush=True)

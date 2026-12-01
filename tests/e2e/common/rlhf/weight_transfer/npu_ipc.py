@@ -27,10 +27,10 @@ from tests.e2e.common.rlhf.common import (
 )
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
-    UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
     generation_signature,
     weight_transfer_servers,
+    weight_update_seeds,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     make_weight_source,
@@ -52,7 +52,9 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_RL_TEST_GPU_MEM_UTIL", "0.45
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
 
 
-def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool, server_url: str, rendezvous: str):
+def _ipc_trainer_peer(
+    local_rank: int, case: WeightUpdateModelCase, packed: bool, server_url: str, rendezvous: str, seeds: tuple[int, ...]
+):
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -81,7 +83,8 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
             source=source,
         )
         try:
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 # Rank 0 releases this barrier after both rollout workers wake.
                 dist.barrier()
                 engine.send_weights()
@@ -115,15 +118,17 @@ def run_npu_ipc_weight_transfer_transaction(
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
+    seeds = weight_update_seeds(source.seed, reload_mode)
     with weight_transfer_servers(
         source,
         case,
+        seeds=seeds,
         backend="npu_ipc",
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-    ) as (server, reference, dummy_signature):
+    ) as (server, references):
         client = server.get_client()
 
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -134,7 +139,7 @@ def run_npu_ipc_weight_transfer_transaction(
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
         peer = mp.spawn(
             _ipc_trainer_peer,
-            args=(case, packed, server.url_root, rendezvous),
+            args=(case, packed, server.url_root, rendezvous, seeds),
             nprocs=TRAINER_WORLD_SIZE - 1,
             join=False,
         )
@@ -159,7 +164,8 @@ def run_npu_ipc_weight_transfer_transaction(
             )
 
             signatures = []
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 post_control(server, "pause")
                 # Same-chip RL: hand the engine's HBM to the co-located trainer
                 # before generating the payload. Level 2 discards the weights and the
@@ -191,7 +197,7 @@ def run_npu_ipc_weight_transfer_transaction(
                     generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
                 )
             if not peer.join(timeout=CONTROL_TIMEOUT):
-                raise TimeoutError("IPC trainer peer did not exit after the two updates")
+                raise TimeoutError("IPC trainer peer did not exit after the weight updates")
         finally:
             if engine is not None:
                 engine.shutdown()
@@ -202,9 +208,4 @@ def run_npu_ipc_weight_transfer_transaction(
             if dist.is_initialized():
                 dist.destroy_process_group()
 
-    assert_weight_update_matches_reference(
-        dummy_signature,
-        reference,
-        signatures,
-        case,
-    )
+    assert_weight_update_matches_reference(references, signatures, case, seeds=seeds)

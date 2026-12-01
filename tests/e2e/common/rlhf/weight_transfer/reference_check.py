@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Startup-load reference and two-update equivalence checks."""
+"""Startup-load references and multi-round update equivalence checks."""
 
 import base64
 import hashlib
@@ -25,6 +25,11 @@ from tests.e2e.common.rlhf.weight_transfer.weight_source import (
 )
 
 UPDATE_ROUNDS = 2
+
+
+def weight_update_seeds(seed: int, reload_mode: str | None) -> tuple[int, ...]:
+    """Direct reload must switch payloads and restore the first one."""
+    return (seed, seed + 1, seed) if reload_mode == "direct" else (seed,) * UPDATE_ROUNDS
 
 
 FULL_DECODE_ONLY_CONFIG = '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1]}'
@@ -263,27 +268,37 @@ def weight_transfer_servers(
     source: FixedRandomWeightSource,
     case: WeightUpdateModelCase,
     *,
+    seeds: tuple[int, ...],
     backend: str,
     tensor_parallel_size: int,
     device_index: int,
     gpu_memory_utilization: float,
     env_dict: dict[str, str],
 ):
-    """Load W independently, then start the dummy lane under identical settings.
+    """Cold-load each payload, then start the dummy lane under identical settings.
 
     The reference server must release every TP device before the live-update
     server starts. Both use the case's environment and the same generated W.
     """
-    reference = reference_signature(
-        source,
-        case,
-        payload_seed=source.seed,
-        port=get_open_port(),
-        gpu_memory_utilization=gpu_memory_utilization,
-        tensor_parallel_size=tensor_parallel_size,
-        device_index=device_index,
-        env_dict=env_dict,
-    )
+    original_seed = source.seed
+    references = {}
+    try:
+        for seed in dict.fromkeys(seeds):
+            source.seed = seed
+            references[seed] = reference_signature(
+                source,
+                case,
+                payload_seed=seed,
+                port=get_open_port(),
+                gpu_memory_utilization=gpu_memory_utilization,
+                tensor_parallel_size=tensor_parallel_size,
+                device_index=device_index,
+                env_dict=env_dict,
+            )
+    finally:
+        source.seed = original_seed
+    if len(references) > 1:
+        assert references[seeds[0]] != references[seeds[1]], f"{case.id}: cold A and B produced identical signatures"
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
@@ -303,30 +318,22 @@ def weight_transfer_servers(
         dummy_signature = generation_signature(
             server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
         )
-        yield server, reference, dummy_signature
+        assert dummy_signature != references[seeds[0]], (
+            f"{case.id}: a dummy-loaded model already matches cold loading; the payload is not observable"
+        )
+        yield server, references
 
 
 def assert_weight_update_matches_reference(
-    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase
+    references, updated_signatures, case: WeightUpdateModelCase, *, seeds: tuple[int, ...]
 ) -> None:
-    """Compare every live update against independent startup loading.
-
-    Dummy output must differ to prove the payload is observable. The first
-    update proves that transfer takes effect; repeated reload checks that
-    layerwise reload and graph-captured storage preserve the same behavior.
-    Comparing updates only to each other could hide consistently wrong loads.
-    """
-    assert dummy_signature != reference_signature, (
-        f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
-        "the reference cannot observe the payload"
+    """Compare every round with independent startup loading of that payload."""
+    assert len(updated_signatures) == len(seeds), (
+        f"{case.id}: expected {len(seeds)} updates, got {len(updated_signatures)}"
     )
-    assert len(updated_signatures) == UPDATE_ROUNDS, (
-        f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
-    )
-    for update_round, signature in enumerate(updated_signatures, start=1):
-        phase = "first live weight update" if update_round == 1 else "repeated live reload"
-        assert signature == reference_signature, (
-            f"{case.id}: {phase} (round {update_round}) does not match normal startup loading of the same weights"
+    for update_round, (seed, signature) in enumerate(zip(seeds, updated_signatures, strict=True), start=1):
+        assert signature == references[seed], (
+            f"{case.id}: update round {update_round} differs from cold loading seed {seed}"
         )
 
 
