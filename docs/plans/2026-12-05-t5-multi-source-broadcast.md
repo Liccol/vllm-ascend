@@ -17,7 +17,7 @@
 - 配套 vLLM main：`65ada0c40e18d1100deee9c3deb351326a309e82`，来自 `.github/vllm-main-verified.commit`。
 - 配套 tag：`v0.34.0`（`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`），来自 `.github/vllm-release-tag.commit`。
 - 参考文档：`Liccol/ref-doc@8b8c0a500e355328ed5c0b0e48d53fc693f2ca9f` 的 2026-12-05 短期清单。
-- 启动状态：可实施；优先复用两套配套已有 trainer hooks。实施计划不是测试通过记录。
+- 启动状态：已建立最新配套原型与专项回归；发现初始化异常等待问题，按先报告后修改的要求等待确认。尚未达到合入条件。
 
 ## 上游核对（2026-12-05 GitHub API）
 
@@ -25,6 +25,9 @@
 | --- | --- | --- |
 | [vllm#62557](https://github.com/vllm-project/vllm/pull/62557) | Merged | `9a9b2c6b78e3c548543cf0f22357c58983d4138f` |
 | [vllm#63256](https://github.com/vllm-project/vllm/pull/63256) | Merged | `737b5a52bcac025754f3ec29aaf567cff5d320c2` |
+| [vllm-ascend#20419](https://github.com/vllm-project/vllm-ascend/pull/20419) | Open Draft | `a9360e37e033d07070c9759728c87496a20acb94` |
+
+补充检索发现 #20419 已实现同题功能，原短期清单漏列。本分支用于最新 main/v0.34.0 对齐与验证，不提交第二个同题上游 PR。该 PR 的旧配套兼容层不直接搬入当前两套配套；已有示例和 E2E 应优先复用、更新路径后验证。
 
 实施前再次核对 head、merge 状态和 open PR；有同题 PR 时复用或协同，不新建重复的上游 PR。
 
@@ -32,7 +35,6 @@
 
 - `vllm_ascend/distributed/weight_transfer/hccl_engine.py`
 - `tests/ut/distributed/weight_transfer/test_hccl_engine.py`
-- `tests/ut/distributed/weight_transfer/test_hccl_multi_source.py (新建)`
 
 ## 实施步骤
 
@@ -92,4 +94,8 @@ pytest -sv tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_qwen_ip
 
 - 已拉取并固定上游 main；两套 vLLM checkout 已建立。
 - 相关 PR 状态和 head 已通过 GitHub API 核对。
-- 本计划初始化时没有功能实测结果；两台内网 NPU 机器 SSH 连接超时。
+- 专项 CPU 隔离运行：配套 main 与 v0.34.0 各 48 passed；原始 Ascend 源码在同组测试下为 11 failed、37 passed。
+- Ruff check、Ruff format、compileall、git diff --check 通过；九项计划 Markdown lint 通过。
+- `bash format.sh ci` 已执行，因缺少 pre-commit 未运行完整 hooks，不计为通过。
+- 两台内网 NPU 机器 SSH 连接超时，模型四路实测与性能数据均未产生。
+- 详细边界和确认问题见 [专项验证与复核记录](2026-12-05-t5-validation.md)。

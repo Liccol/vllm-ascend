@@ -198,7 +198,7 @@ def test_trainer_init_builds_rank_zero_handshake(sender, packed):
         patch("torch.accelerator.current_device_index", return_value=0),
         patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init", return_value=MagicMock()) as init,
     ):
-        engine = WeightTransferTrainerFactory.trainer_init(info, client=client, source=MagicMock())
+        engine = WeightTransferTrainerFactory.trainer_init(info, client=client, source=MagicMock(metadata=[]))
     assert engine.is_sender is sender
     if sender:
         payload = client.init_weight_transfer_engine.call_args.args[0]
@@ -215,6 +215,7 @@ def test_trainer_normalizes_source_for_both_modes(packed):
     engine = _trainer()
     engine.device = torch.device("cpu")  # CPU stand-in for the assigned NPU.
     engine.model_update_group = MagicMock()
+    engine.model_update_group.rank = 0
     engine.packed = packed
     tensor = MagicMock()
     tensor.detach.return_value.to.return_value.contiguous.return_value = torch.ones(1)
@@ -408,3 +409,100 @@ def test_worker_metadata_is_per_model_and_cleared_on_reinit():
         engine.model_update_group.broadcast.reset_mock()
         engine.receive_weights(full)
         engine.model_update_group.broadcast.assert_called_once()
+
+
+@pytest.mark.parametrize("rank,group_rank", [(0, 0), (3, 1), (7, None)])
+def test_trainer_init_maps_owner_ranks_to_transfer_group(rank, group_rank):
+    info = HCCLTrainerInitInfo(rank=rank, master_address="host", master_port=1234, world_size=4)
+    source = MagicMock(
+        metadata=[
+            ParamMeta(name="stage0", dtype=torch.float32, shape=(1,), owners=(0,)),
+            ParamMeta(name="stage1", dtype=torch.float32, shape=(1,), owners=(3, 7)),
+        ]
+    )
+    client = MagicMock()
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as open_group:
+        engine = HCCLTrainerWeightTransferEngine.trainer_init(info, client=client, source=source)
+    assert engine.rank == rank
+    if group_rank is None:
+        open_group.assert_not_called()
+    else:
+        assert open_group.call_args.kwargs["rank"] == group_rank
+    if rank == 0:
+        assert client.init_weight_transfer_engine.call_args.args[0]["rank_offset"] == 2
+    else:
+        client.init_weight_transfer_engine.assert_not_called()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_nonzero_owner_broadcasts_on_npu(packed):
+    engine = _trainer(False)
+    engine.model_update_group = MagicMock(rank=1)
+    engine.packed = packed
+    tensor = torch.ones(2)
+    engine.source.iter_full.return_value = iter([("w", tensor)])
+    meta = [ParamMeta(name="w", dtype=torch.float32, shape=(2,), owners=(3,))]
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_producer") as producer:
+        engine._broadcast(meta, 1)
+    if packed:
+        assert producer.call_args.kwargs["src"] == 1
+        assert list(producer.call_args.kwargs["iterator"]) == [("w", tensor)]
+    else:
+        assert engine.model_update_group.broadcast.call_args.kwargs["src"] == 1
+        assert torch.equal(engine.model_update_group.broadcast.call_args.args[0], tensor)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_other_broadcaster_receives_without_gathering_or_loading(packed):
+    engine = _trainer()
+    engine.model_update_group = MagicMock(rank=0)
+    engine.packed = packed
+    meta = [ParamMeta(name="stage1", dtype=torch.float32, shape=(2,), owners=(3,))]
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer") as consumer:
+        engine._broadcast(meta, 1)
+    engine.source.iter_full.assert_not_called()
+    if packed:
+        assert consumer.call_args.kwargs["src"] == 1
+        assert list(consumer.call_args.kwargs["iterator"]) == [("stage1", ([2], torch.float32))]
+        consumer.call_args.kwargs["post_unpack_func"]([("stage1", torch.ones(2))])
+    else:
+        assert engine.model_update_group.broadcast.call_args.kwargs["src"] == 1
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_worker_routes_and_reuses_metadata_per_source(packed):
+    engine = _make_engine()
+    engine._init_info = HCCLWeightTransferInitInfo(
+        master_address="host", master_port=1234, rank_offset=2, world_size=3, packed=packed
+    )
+    engine.rank_offset = 2
+    engine.model_update_group = MagicMock()
+    received = []
+
+    def receive(**kwargs):
+        received.append((kwargs["src"], list(kwargs["iterator"])))
+
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer", side_effect=receive):
+        for src in (0, 1):
+            engine.receive_weights(
+                HCCLWeightTransferUpdateInfo(names=[f"w{src}"], dtype_names=["float32"], shapes=[[src + 1]], src=src)
+            )
+        for src in (0, 1):
+            engine.receive_weights(HCCLWeightTransferUpdateInfo(src=src))
+    if packed:
+        expected = [(src, [(f"w{src}", ([src + 1], torch.float32))]) for src in (0, 1)]
+        assert received == expected * 2
+    else:
+        assert [call.kwargs["src"] for call in engine.model_update_group.broadcast.call_args_list] == [0, 1, 0, 1]
+        assert [call.args[0][0][0] for call in engine.model.load_weights.call_args_list] == ["w0", "w1", "w0", "w1"]
+
+
+@pytest.mark.parametrize("src", [-1, 2])
+def test_worker_rejects_source_outside_trainer_ranks(src):
+    engine = _make_engine()
+    engine._init_info = HCCLWeightTransferInitInfo(master_address="host", master_port=1234, rank_offset=2, world_size=3)
+    engine.rank_offset = 2
+    engine.model_update_group = MagicMock()
+    with pytest.raises(ValueError, match="src must be a sender rank"):
+        engine.receive_weights(HCCLWeightTransferUpdateInfo(src=src))
+    engine.model_update_group.broadcast.assert_not_called()
