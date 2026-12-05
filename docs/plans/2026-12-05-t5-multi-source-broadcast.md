@@ -13,11 +13,11 @@
 ## 固定基线与状态
 
 - 分支：`up-ref/t5-multi-source-broadcast`
-- Ascend 上游 main：`f5a95d4200fbd63e7b2724a4f48d0a419c2f9464`。
+- Ascend 上游 main：`b9390f29a9116a35d667fdfd159b386aa7ccd334`（继续开发时重新拉取并同步）。
 - 配套 vLLM main：`65ada0c40e18d1100deee9c3deb351326a309e82`，来自 `.github/vllm-main-verified.commit`。
 - 配套 tag：`v0.34.0`（`62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`），来自 `.github/vllm-release-tag.commit`。
 - 参考文档：`Liccol/ref-doc@8b8c0a500e355328ed5c0b0e48d53fc693f2ca9f` 的 2026-12-05 短期清单。
-- 启动状态：已建立最新配套原型与专项回归；发现初始化异常等待问题，按先报告后修改的要求等待确认。尚未达到合入条件。
+- 启动状态：R1 已修复，main/tag 隔离 CPU 专项各 70 项通过；实机限定 `lch-main-wt-research` 容器与 device 12–15，卡冲突时先停测并询问用户。尚未达到合入条件。
 
 ## 上游核对（2026-12-05 GitHub API）
 
@@ -35,12 +35,18 @@
 
 - `vllm_ascend/distributed/weight_transfer/hccl_engine.py`
 - `tests/ut/distributed/weight_transfer/test_hccl_engine.py`
+- `tests/ut/distributed/weight_transfer/test_hccl_multi_source.py`
+- `tests/e2e/pull_request/four_card/rlhf/test_hccl_multi_source.py`
 
 ## 实施步骤
 
 ### Step 1
 
 比较继承 trainer_init + endpoint hook、复制 owner planner、另建 backend 三种方式；选用现成 hooks，避免自建 ownership 协议。
+
+继续开发时确认：两套配套和当前上游均没有可覆写的 rendezvous hook。为避免 endpoint 失败后等待阻塞的 worker RPC，本地保留 trainer 初始化与非等待退出编排，复用 `_broadcast_plan`、worker payload hook 和发送循环。局部镜像上游的初始化校验，并用行为回归防止放宽 ownership 约束；不引入全局 monkey patch 或 client 代理层。
+
+R1 修复步骤：先添加 endpoint/RPC 失败回归，确认旧原型失败；实现本地初始化退出；重跑 main/tag 专项，再复用 #20419 的真实数值与四卡模型验证思路。`wait=False` 只保证本调用不等待，不能终止仍在运行的 RPC；完整进程有界退出由 T9 处理。
 
 ### Step 2
 
@@ -94,8 +100,8 @@ pytest -sv tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/test_qwen_ip
 
 - 已拉取并固定上游 main；两套 vLLM checkout 已建立。
 - 相关 PR 状态和 head 已通过 GitHub API 核对。
-- 专项 CPU 隔离运行：配套 main 与 v0.34.0 各 48 passed；原始 Ascend 源码在同组测试下为 11 failed、37 passed。
+- 专项 CPU 隔离运行：配套 main 与 v0.34.0 各 70 passed；R1 的 endpoint 失败回归在修复前为 1 failed、49 passed。
 - Ruff check、Ruff format、compileall、git diff --check 通过；九项计划 Markdown lint 通过。
-- `bash format.sh ci` 已执行，因缺少 pre-commit 未运行完整 hooks，不计为通过。
-- 两台内网 NPU 机器 SSH 连接超时，模型四路实测与性能数据均未产生。
+- `bash format.sh ci` 已执行：Python/Markdown/拼写等检查通过，完整 hooks 因 Windows 环境限制未全绿；详见验证记录。
+- SSH 已恢复；已确认指定容器可用、配套 tag 为 v0.34.0、12–15 卡暂无进程。实机记录需在模型命令执行后另行补齐。
 - 详细边界和确认问题见 [专项验证与复核记录](2026-12-05-t5-validation.md)。

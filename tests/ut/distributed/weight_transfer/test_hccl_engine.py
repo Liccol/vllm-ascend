@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from threading import Event, Thread
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -434,6 +435,56 @@ def test_trainer_init_maps_owner_ranks_to_transfer_group(rank, group_rank):
         client.init_weight_transfer_engine.assert_not_called()
 
 
+@pytest.mark.parametrize("failure_at", ["endpoint", "worker"])
+def test_trainer_init_failure_closes_group_without_waiting_for_blocked_rpc(failure_at):
+    info = HCCLTrainerInitInfo(rank=0, master_address="host", master_port=1234, world_size=2)
+    client = MagicMock()
+    source = MagicMock(metadata=[ParamMeta(name="w", dtype=torch.float32, shape=(1,))])
+    rpc_started, release_rpc, rpc_finished, init_finished = Event(), Event(), Event(), Event()
+    group = MagicMock()
+    failure = RuntimeError(f"injected {failure_at} failure")
+    errors = []
+
+    def init_worker(_payload):
+        rpc_started.set()
+        try:
+            if failure_at == "worker":
+                raise failure
+            assert release_rpc.wait(10), "test did not release the worker RPC"
+        finally:
+            rpc_finished.set()
+
+    def open_endpoint(engine, _info):
+        assert rpc_started.wait(5), "worker RPC did not start"
+        engine.model_update_group = group
+        if failure_at == "endpoint":
+            raise failure
+
+    def initialize():
+        try:
+            HCCLTrainerWeightTransferEngine.trainer_init(info, client=client, source=source)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            init_finished.set()
+
+    client.init_weight_transfer_engine.side_effect = init_worker
+    with patch.object(HCCLTrainerWeightTransferEngine, "_open_trainer_endpoint", open_endpoint):
+        initializer = Thread(target=initialize, daemon=True)
+        try:
+            initializer.start()
+            assert init_finished.wait(3), "trainer init waited for the blocked worker RPC after endpoint failure"
+            assert errors == [failure]
+            group.close.assert_called_once_with()
+            if failure_at == "endpoint":
+                assert not rpc_finished.is_set()
+        finally:
+            release_rpc.set()
+            initializer.join(timeout=5)
+    assert not initializer.is_alive()
+    assert rpc_finished.wait(5)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_nonzero_owner_broadcasts_on_npu(packed):
     engine = _trainer(False)
@@ -506,3 +557,56 @@ def test_worker_rejects_source_outside_trainer_ranks(src):
     with pytest.raises(ValueError, match="src must be a sender rank"):
         engine.receive_weights(HCCLWeightTransferUpdateInfo(src=src))
     engine.model_update_group.broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "owners,world_size",
+    [([(0, 2), (4, 2)], 4), ([(0,), None, (4,)], 4), ([(4, 0)], 4), ([(0,), (4,)], 2)],
+)
+def test_ownership_refusals_match_upstream_before_rendezvous(owners, world_size):
+    metadata = [ParamMeta(str(index), torch.float32, (1,), owners=value) for index, value in enumerate(owners)]
+    source = MagicMock(metadata=metadata)
+    for engine_type in (NCCLTrainerWeightTransferEngine, HCCLTrainerWeightTransferEngine):
+        client = MagicMock()
+        with patch.object(engine_type, "_open_trainer_endpoint") as endpoint:
+            for rank in (0, 2, 4):
+                info = HCCLTrainerInitInfo(rank=rank, master_address="host", master_port=1234, world_size=world_size)
+                with pytest.raises(ValueError):
+                    engine_type.trainer_init(info, client=client, source=source)
+        endpoint.assert_not_called()
+        client.init_weight_transfer_engine.assert_not_called()
+
+
+@pytest.mark.parametrize("src", [-1, True, False, 1.0, "1", None])
+def test_update_rejects_non_integer_or_negative_source(src):
+    with pytest.raises(ValueError, match="src"):
+        HCCLWeightTransferUpdateInfo(src=src)
+
+
+@pytest.mark.parametrize("rank_offset,world_size", [(0, 2), (2, 2), (3, 2), (True, 2), (1, 0), (1, 2.0)])
+def test_worker_rejects_invalid_rank_layout_before_rendezvous(rank_offset, world_size):
+    engine = _make_engine()
+    info = HCCLWeightTransferInitInfo(
+        master_address="host", master_port=1234, rank_offset=rank_offset, world_size=world_size
+    )
+    with (
+        patch.object(engine, "_stateless_init_process_group") as initialize,
+        pytest.raises(ValueError, match="rank_offset"),
+    ):
+        engine.init_transfer_engine(info)
+    initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("world_size,valid", [(6, True), (5, False)])
+def test_worker_rank_includes_data_parallel_offset(world_size, valid):
+    engine = _make_engine()
+    engine.parallel_config = SimpleNamespace(data_parallel_index=1, world_size=2, rank=1)
+    info = HCCLWeightTransferInitInfo(master_address="host", master_port=1234, rank_offset=2, world_size=world_size)
+    with patch.object(engine, "_stateless_init_process_group") as initialize:
+        if valid:
+            engine.init_transfer_engine(info)
+            initialize.assert_called_once_with("host", 1234, 5, 6, device=0)
+        else:
+            with pytest.raises(ValueError, match="worker group rank"):
+                engine.init_transfer_engine(info)
+            initialize.assert_not_called()

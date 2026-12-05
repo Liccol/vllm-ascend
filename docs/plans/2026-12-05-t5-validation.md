@@ -1,67 +1,75 @@
-# T5 最新配套原型验证与复核
+# T5 多来源 HCCL 验证与复核
 
-日期：2026-12-05。当前状态：**开发原型，存在一项已确认时序回归，未进入合入流程**。
+日期：2026-12-05。状态：**R1 已修复；隔离 CPU 专项通过，实机模型验证待完成**。
 
-## 范围与基线
+## 固定版本与范围
 
-- Ascend 基线：`f5a95d4200fbd63e7b2724a4f48d0a419c2f9464`。
+- 分支：`up-ref/t5-multi-source-broadcast`。
+- 最新同步的 Ascend main：`b9390f29a9116a35d667fdfd159b386aa7ccd334`。
 - vLLM verified main：`65ada0c40e18d1100deee9c3deb351326a309e82`。
 - vLLM tag：`v0.34.0` / `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`。
-- 原型保留默认来源 0，透传 trainer rank，复用公共 owner/group-rank 规划；HCCL 数据面支持按来源发送和丢弃接收，worker metadata 按 `(model, src)` 隔离。
-- 未改变 IPC、M2N、LoadPlan、模型加载器或生产配置；本分支不是这些能力的交付证据。
+- 复用公共 ownership 规划、worker payload 编码和发送循环；本地保留 HCCL 初始化异常退出、NPU 数据面和旧 packed wire 参数。
+- 支持稀疏 trainer rank 映射、按来源发送或丢弃接收，metadata 按 `(model, src)` 隔离；默认来源仍为 0。
 
-## 重复工作核对
+## 已有实现与接续范围
 
-补充 GitHub 搜索发现 [Ascend #20419](https://github.com/vllm-project/vllm-ascend/pull/20419)（Annarine，Open Draft，head `a9360e37e033d07070c9759728c87496a20acb94`）已经实现同题方案。
+[Ascend #20419](https://github.com/vllm-project/vllm-ascend/pull/20419) 已有同题 Draft（head `a9360e37e033d07070c9759728c87496a20acb94`），原参考清单漏列。本分支用于当前 main/tag 对齐和验证，不新建同题上游 PR。
 
-该 PR 有旧版/新版两套 trainer adapter、示例、CPU 协议测试和四卡 E2E，原参考文档未列出它。本分支仅作为当前 main/tag 的接续对齐与验证，不新建同题上游 PR。其作者报告的测试不计入本次实测；它自身也明确缺少 NPU 验收。
+复用了该 PR 的两来源/两 worker 数值传输与四卡冷启动对照思路；按当前 packed 协议、stream 生命周期、公共测试目录和逻辑/物理设备映射更新。旧版 adapter 不带入当前仅需 main/v0.34.0 的分支；作者历史测试与本次结果分开记录。
 
-## 实际验证
+## 本次实际验证
 
 | 检查 | 结果 | 边界 |
 | --- | --- | --- |
-| 配套 main 专项 CPU 用例 | 48 passed | 源码隔离加载，设备 mock |
-| v0.34.0 专项 CPU 用例 | 48 passed | 源码隔离加载，设备 mock |
-| 同组用例运行在未修改 Ascend 源码 | 11 failed、37 passed | 确认新增覆盖能检出原始缺口 |
-| Ruff check / format | 通过 | 两个改动的 Python 文件 |
-| compileall / git diff --check | 通过 | 改动文件 |
-| 九项计划 Markdown lint | 通过 | markdownlint-cli 0.45.0，仓库配置 |
-| bash format.sh ci | 未通过 | 缺少 pre-commit，完整 hooks 未运行 |
-| NPU 模型、性能 | 未运行 | 192.168.13.188 / .190 的 SSH 超时 |
+| 配套 main 专项 CPU | 70 passed | 实际 engine、send loop、packed helper；设备/导入边界 mock |
+| v0.34.0 专项 CPU | 70 passed | 同上 |
+| R1 修复前回归 | 1 failed、49 passed | endpoint 失败等待 RPC 的场景能检出原问题 |
+| 两来源、两 worker 数值传输 | 两套配套的 packed/unpacked 均通过 | 混合 dtype、标量、跨 chunk、二轮改值及 metadata 复用 |
+| ownership 拒绝行为 | 与上游一致 | 所有 trainer rank 在 rendezvous 前拒绝无效 ownership |
+| Ruff、Markdown、拼写 | 通过 | format.sh ci 中相应 hooks |
+| 完整 bash format.sh ci | 未全绿 | Windows 无 /bin/bash、shellcheck，clang-format 运行失败，两个 python3 hook 不可用 |
+| NPU 模型四路与性能 | 待执行 | 不将隔离 CPU 结果作为模型验收 |
 
-专项运行使用 PyTorch `2.10.0+cpu`、Python 3.12.16、pytest 8.4.2，加载两套 checkout 中未经修改的 upstream base/common/NCCL engine/factory/packed 模块及本分支实际 HCCL engine/packed helper。配置类型、日志、平台、reload 和设备边界使用隔离 shim/mock；不是安装完整 vLLM 后运行仓库全部 UT。
+CPU 专项使用 Python 3.12.16、PyTorch `2.10.0+cpu`、pytest 8.4.2，加载固定 upstream base/common/NCCL engine/factory/packed 及实际 Ascend 引擎和 packed helpers。配置/平台/reload 导入边界、设备执行、stream/event 和原生 collective 使用 shim/mock；这是源码隔离运行，不是完整安装环境中的仓库 UT。
 
-Windows 系统的旧 MSVC runtime 导致初次加载 PyTorch 失败；在测试进程中显式加载机器已有的新 runtime 后执行专项用例，未替换系统 DLL。原型只证明来源路由和生命周期调用行为，未证明原生 HCCL collective、NPU stream 或模型输出正确。
+并发数值回归保留实际调度、发送、接收、丢弃和打包解包；CPU 模拟 collective 检查每个参与方的来源、shape、dtype 和数值。每个线程代表一个独立设备，使用独立设备编号和 thread-local stream，以保留 packed helper 的按设备互斥约束。
 
-## 对抗式复核
+## R1：初始化异常退出修复
 
-复核期间未继续修改生产实现。以下位置均指当前原型及固定配套。
+此前继承 `trainer_init` 会进入配套 `nccl_common.run_trainer_rendezvous` 的线程池上下文。endpoint 报错后仍等待 worker RPC，外层清理无法执行。固定函数体故障注入中，endpoint 立即报错仍等待 0.4 秒 RPC 后才返回，实测传播耗时 0.401 秒。
 
-| 视角 | 核对位置与证据 | 结论边界 |
+用户已确认继续开发。两套配套和最新 upstream main 均未提供 rendezvous hook，因此在 `hccl_engine.py:241` 保留本地初始化与 `executor.shutdown(wait=False)`，复用 `_broadcast_plan`、payload hook 和 `_manifest`。初始化 ownership 校验需局部镜像上游，通过对照行为回归防止放宽约束。
+
+新增事件回归阻塞 worker RPC，验证 endpoint 错误在释放 RPC 之前返回、原异常保留、已建立通信组关闭；另覆盖 worker RPC 自身失败。测试在旧原型上失败，在修复后的两套配套上通过。
+
+`wait=False` 不会杀死 RPC 线程，也不保证进程退出或原生 `close()` 有界；完整有界清理与重启由 T9 验证。
+
+English: The local HCCL initialization path now releases the caller after endpoint failure without joining the blocked worker-init RPC. Ownership planning and payload encoding remain upstream. This does not guarantee bounded process exit or native communicator cleanup.
+
+## 对抗式复核覆盖
+
+生产路径均相对于 `vllm_ascend/distributed/weight_transfer/`，测试位于 `tests/ut/distributed/weight_transfer/`。
+
+| 视角 | 定位与证据 | 结论边界 |
 | --- | --- | --- |
-| 安全 | `hccl_engine.py:145-160` 校验来源范围并按模型/来源查 metadata；`test_hccl_engine.py:501` 覆盖越界来源 | 没有新增外部执行入口；不替代 HTTP 身份认证审查 |
-| 性能 | `hccl_engine.py:250-296` 只遍历本来源参数；transfer-group 成员按 collective 要求消费其他来源；unpacked 保持同步等待 | 未实测吞吐、内存或暂停时间，不宣称收益 |
-| 边界 | `test_hccl_engine.py:415` 覆盖稀疏 trainer ranks 与 gather-only rank；`:473` 覆盖两个来源的二轮 metadata 复用 | CPU mock 测试通过，不替代多进程实机值校验 |
-| 时序 | 下述 R1 故障注入及固定配套的 executor 退出语义 | 已确认一项回归，等待确认修复 |
+| 安全 | `hccl_engine.py:63`、`:86` 的 src 类型/范围、初始化 rank 布局验证及对应拒绝用例 | 非整数、布尔、负值和越界来源在 native collective 前拒绝；HTTP 权限未改变 |
+| 性能 | `hccl_engine.py:241`、`:337`、`:364` | 初始化检查不进入每轮热路径；组内成员按 collective 约束消费其他来源。无实机性能结论 |
+| 边界 | `test_hccl_engine.py` 的 ownership 对照与 DP 偏移用例；`test_hccl_multi_source.py` 数值回归 | 混合 dtype/标量、二轮不同值有断言，不替代模型验证 |
+| 时序 | `test_hccl_engine.py` 的事件阻塞 init 回归与并发数值回归 | R1 已通过；真实 NPU stream 和 native communicator 仍待验证 |
 
-### R1 [P1] endpoint 初始化失败仍等待阻塞的 worker RPC
+## 容器与设备约束
 
-**位置**：本分支 `vllm_ascend/distributed/weight_transfer/hccl_engine.py:192` 删除本地 `trainer_init` 覆写后继承上游；配套 [nccl_engine.py:526](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/weight_transfer/nccl_engine.py#L526) 调用 [nccl_common.py:168](https://github.com/vllm-project/vllm/blob/65ada0c40e18d1100deee9c3deb351326a309e82/vllm/distributed/weight_transfer/nccl_common.py#L168) 的线程池上下文。
+远端只在 `lch-main-wt-research` 容器内操作，临时检出和日志放 `/tmp/wt-research-20261205`（已确认是容器 overlay）。不修改已有 `/vllm-workspace` checkout、不写宿主机挂载目录；模型资产只读。
 
-**触发条件**：worker init RPC 已进入等待，trainer endpoint 初始化抛异常。线程池上下文退出会等待 RPC 线程结束，外层 `engine.shutdown()` 也必须等 helper 返回后才能执行。
+容器原始源码：Ascend `b3e383e76b5e3d697ef419795a26778206099ec7`，vLLM tag `62d4bc3c7e33b1b6c906e233e6af2d3506c482ca`。验证须指向本分支最新提交。已确认 `ASCEND_RT_VISIBLE_DEVICES=12,13,14,15` 时框架可见设备数为 4。每次实测前检查占用；发现冲突先停测并询问用户。
 
-**影响**：本来能够立即上报的初始化错误被远端 RPC 的等待拖住；RPC 不返回时初始化错误路径也无法结束。原始 Ascend 基线 `hccl_engine.py:274` 明确使用 `executor.shutdown(wait=False)`，因此这不是仅继承来的既有 Ascend 行为。
+四卡专项命令（需准备本分支源码和依赖）：
 
-**实验证据**：从固定配套 AST 提取 `run_trainer_rendezvous` 原函数体，令 worker 函数先发出 entered 事件再阻塞 0.4 秒，endpoint 等事件后立即抛错。错误传播耗时实测 **0.401 秒**，验证异常路径等待 worker。更长等待按相同退出语义延长，不需要真实 NPU 才能触发。
+```bash
+ASCEND_RT_VISIBLE_DEVICES=12,13,14,15 VLLM_TEST_MODEL=/mnt/weight/Qwen3-0.6B \
+pytest -sv tests/e2e/pull_request/four_card/rlhf/test_hccl_multi_source.py
+```
 
-**误报反驳**：若 worker RPC 总能在 endpoint 失败时立即结束，这一等待无影响。但调用的 client 协议没有保证这种联动取消，故障注入也证明等待发生；现有 Ascend 非等待退出分支进一步证明这是本次改变。该反驳不成立，保留 R1。
+训练来源使用父进程逻辑卡 2、3（物理 14、15），TP2 server 使用逻辑卡 0、1（物理 12、13）。通过公共 `server_visible_devices` 解析子进程物理可见性。
 
-**修改方向**：保留 Ascend 的非等待退出语义并复用 ownership/group-rank 规划；或在配套支持可覆写 rendezvous hook 后使用该扩展点。不得通过全局 monkey patch 修改所有后端，也不得声称 `wait=False` 可以终止仍在运行的 RPC 线程；完整有界退出归 T9 验证。
-
-**English**: Inheriting `trainer_init` routes HCCL rendezvous through an executor context that waits for the worker-init RPC even when trainer endpoint initialization raises. A blocked RPC therefore delays error propagation and prevents outer cleanup from running. Preserve the existing non-waiting failure path while reusing upstream ownership planning, or consume an upstream rendezvous extension point.
-
-按用户提供的 AGENTS.md“先报告后修改……输出缺陷清单并等待确认后再改”，R1 未修复；当前分支不得标记可合入。
-
-## 后续门槛
-
-先处理 R1 并与 #20419 对齐，再验证多来源真实数值传输与四路模型回归。合入前必须在 PR 简介或评论中记录最新分支的本地模型 IPC/HCCL × packed/unpacked、两仓 SHA、配套、模型、命令与日志。未运行、跳过和隔离 CPU 用例不能替代该记录。
+专项用例保留 packed/unpacked，完整执行 A→B→A、每个 payload 独立冷启动对照，所有来源完成后才恢复调度。未实测和 skip 不计通过。合入前仍须补最新代码的本地 IPC/HCCL × packed/unpacked、两仓 SHA、配套、模型、命令与日志。
