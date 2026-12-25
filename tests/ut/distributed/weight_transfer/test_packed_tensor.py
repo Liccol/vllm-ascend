@@ -361,7 +361,7 @@ def test_packed_npu_ipc_producer_single_chunk():
         chunks = list(
             packed_npu_ipc_producer(
                 iterator=iter([("w", tensor)]),
-                npu_uuid="node-0",
+                npu_uuid="physical-npu-7",
                 post_iter_func=lambda item: item[1],
                 buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
@@ -373,7 +373,7 @@ def test_packed_npu_ipc_producer_single_chunk():
     assert chunk.shapes == [[4]]
     assert chunk.dtype_names == ["float32"]
     assert chunk.tensor_sizes == [16]  # 4 float32 = 16 bytes
-    assert chunk.ipc_handle == {"node-0": args_sentinel}
+    assert chunk.ipc_handle == {"physical-npu-7": args_sentinel}
 
 
 def test_packed_npu_ipc_producer_empty_iterator():
@@ -805,27 +805,6 @@ def test_packed_npu_ipc_producer_handles_multiple_tensors_one_chunk():
     assert chunks[0].names == ["a", "b"]
     assert chunks[0].shapes == [[2], [3]]
     assert chunks[0].tensor_sizes == [8, 12]
-
-
-def test_packed_npu_ipc_producer_ipc_handle_key_matches_npu_uuid():
-    """The ``ipc_handle`` dict key equals the ``npu_uuid`` argument.
-
-    The consumer looks up the handle by its own UUID, so the producer must
-    store it under the UUID it was given.
-    """
-    patcher, args_sentinel = _install_fake_reduce_tensor()
-    with patcher:
-        chunks = list(
-            packed_npu_ipc_producer(
-                iterator=iter([("w", torch.zeros(4, dtype=torch.float32))]),
-                npu_uuid="physical-npu-7",
-                post_iter_func=lambda item: item[1],
-                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
-            )
-        )
-
-    assert "physical-npu-7" in chunks[0].ipc_handle
-    assert chunks[0].ipc_handle["physical-npu-7"] == args_sentinel
 
 
 # ---------------------------------------------------------------------------
