@@ -169,11 +169,12 @@ def test_packed_broadcast_producer_single_tensor():
     packed_broadcast_producer(
         iterator=iterator,
         group=group,
-        src=0,
+        src=3,
         post_iter_func=lambda item: item[1],
     )
 
     assert group.broadcast.call_count == 1
+    assert group.broadcast.call_args.kwargs["src"] == 3
     sent = group.broadcast.call_args[0][0]
     assert sent.dtype == torch.uint8
     # 12 float32 = 48 bytes
@@ -243,19 +244,6 @@ def test_packed_broadcast_producer_empty_iterator():
     group.broadcast.assert_not_called()
 
 
-def test_packed_broadcast_producer_passes_src_rank():
-    """``src`` is forwarded to ``group.broadcast`` unchanged."""
-    group = _make_group_mock()
-    packed_broadcast_producer(
-        iterator=iter([("w", torch.zeros(4, dtype=torch.float32))]),
-        group=group,
-        src=3,
-        post_iter_func=lambda item: item[1],
-        buffer_size_bytes=_ALIGNED_CAPACITY,
-    )
-    assert group.broadcast.call_args.kwargs.get("src") == 3
-
-
 # ---------------------------------------------------------------------------
 # packed_broadcast_consumer
 # ---------------------------------------------------------------------------
@@ -275,10 +263,11 @@ def test_packed_broadcast_consumer_single_tensor():
     packed_broadcast_consumer(
         iterator=iter([("w", ([12], torch.float32))]),
         group=group,
-        src=0,
+        src=2,
         post_unpack_func=lambda weights: received.extend(weights),
     )
 
+    assert group.broadcast.call_args.kwargs["src"] == 2
     assert len(received) == 1
     name, tensor = received[0]
     assert name == "w"
@@ -322,21 +311,6 @@ def test_packed_broadcast_consumer_empty_iterator():
     )
     group.broadcast.assert_not_called()
     assert received == []
-
-
-def test_packed_broadcast_consumer_passes_src_rank():
-    """``src`` is forwarded to ``group.broadcast``."""
-    packed = torch.zeros(4, dtype=torch.uint8)
-    group = _make_group_mock()
-    group.broadcast = MagicMock(side_effect=lambda t, **kw: t.copy_(packed))
-
-    packed_broadcast_consumer(
-        iterator=iter([("w", ([1], torch.float32))]),
-        group=group,
-        src=2,
-        post_unpack_func=lambda _: None,
-    )
-    assert group.broadcast.call_args.kwargs.get("src") == 2
 
 
 def test_packed_broadcast_consumer_handles_multiple_dtypes():
