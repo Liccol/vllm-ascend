@@ -542,26 +542,6 @@ def test_packed_npu_ipc_consumer_overwrites_device_index():
     assert rebuilt_args[6] == 5
 
 
-def test_packed_npu_ipc_consumer_clones_slices():
-    """Consumer returns independent storage so producer reuse is safe."""
-    packed = torch.zeros(8, dtype=torch.uint8)
-    patcher = _install_fake_rebuild_npu_tensor(packed)
-    # Args tuple must have at least 7 elements (index 6 = device_index).
-    fake_args = ("uuid", 8, 0, 0, 0, 0, 0)
-    with patcher:
-        weights = packed_npu_ipc_consumer(
-            ipc_handle={"node-0": fake_args},
-            physical_npu_id="node-0",
-            names=["a", "b"],
-            shapes=[[1], [1]],
-            dtype_names=["float32", "float32"],
-            tensor_sizes=[4, 4],
-            device_index=0,
-        )
-    # Each returned tensor must have its own storage (not a view into ``packed``).
-    assert weights[0][1].storage().data_ptr() != weights[1][1].storage().data_ptr()
-
-
 def test_packed_npu_ipc_consumer_truncates_to_content_size():
     """Consumer slices the rebuilt buffer to ``sum(tensor_sizes)``."""
     # Packed buffer has 16 bytes, but only 4 are meaningful.
@@ -877,8 +857,9 @@ def test_packed_npu_ipc_consumer_clones_each_slice_independently():
             device_index=0,
         )
 
-    ptrs = [w[1].storage().data_ptr() for w in weights]
-    assert len(set(ptrs)) == 3, f"expected 3 distinct storage ptrs, got {ptrs}"
+    ptrs = {tensor.untyped_storage().data_ptr() for _, tensor in weights}
+    assert len(weights) == len(ptrs) == 3
+    assert packed.untyped_storage().data_ptr() not in ptrs
 
 
 def _assert_packed_roundtrip(backend, tensors, buffer_size):
