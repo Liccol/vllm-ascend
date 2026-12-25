@@ -35,7 +35,6 @@ These cover the bugs that broke ``examples/rl/rlhf_http_npu_ipc.py``:
    ``model.load_weights``.
 """
 
-import inspect
 import os
 import sys
 import types
@@ -87,12 +86,6 @@ def _patch_reload_module(*, initialize=None, finalize=None):
     )
 
 
-def test_init_accepts_model_argument():
-    """Bug 1: __init__ must accept the optional ``model`` argument."""
-    params = inspect.signature(NPUIPCWeightTransferEngine.__init__).parameters
-    assert "model" in params
-
-
 def test_init_passes_model_to_super():
     captured: dict = {}
 
@@ -101,7 +94,7 @@ def test_init_passes_model_to_super():
 
     with patch.object(WeightTransferEngine, "__init__", fake_init_v1):
         device = torch.device("npu:0")
-        NPUIPCWeightTransferEngine("config", "vllm_config", device, "model")
+        NPUIPCWeightTransferEngine("config", "vllm_config", device, model="model")
 
     assert captured["args"] == ("config", "vllm_config", device, "model")
 
