@@ -170,9 +170,9 @@ def test_trainer_defaults_to_packed_like_upstream():
     assert _trainer().packed is True
 
 
-@pytest.mark.parametrize("sender", [False, True])
-@pytest.mark.parametrize("packed", [False, True])
-def test_trainer_init_builds_rank_zero_handshake(sender, packed):
+# Non-senders return before the handshake. Exercise their non-default packing mode.
+@pytest.mark.parametrize(("packed", "sender"), [(False, False), (False, True), (True, True)])
+def test_trainer_init_builds_rank_zero_handshake(packed, sender):
     info = HCCLTrainerInitInfo(
         rank=0 if sender else 1, master_address="host", master_port=1234, world_size=3, packed=packed
     )
@@ -184,6 +184,7 @@ def test_trainer_init_builds_rank_zero_handshake(sender, packed):
     ):
         engine = WeightTransferTrainerFactory.trainer_init(info, client=client, source=MagicMock())
     assert engine.is_sender is sender
+    assert engine.packed is packed
     if sender:
         payload = client.init_weight_transfer_engine.call_args.args[0]
         assert payload["rank_offset"] == 1
