@@ -36,7 +36,6 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
-    DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     NPUPackedIpcChunk,
     packed_broadcast_consumer,
     packed_broadcast_producer,
@@ -47,6 +46,8 @@ from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.packed_tensor"
 _ALIGNED_CAPACITY = 16
+# The largest single-chunk fixture below holds five FP32 values (20 bytes).
+_SMALL_IPC_BUFFER_BYTES = 32
 
 
 def _hccl_stream_count(producer, num_buffers):
@@ -388,7 +389,7 @@ def test_packed_npu_ipc_producer_single_chunk():
                 iterator=iter([("w", tensor)]),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
 
@@ -410,7 +411,7 @@ def test_packed_npu_ipc_producer_empty_iterator():
                 iterator=iter([]),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
     assert chunks == []
@@ -474,7 +475,7 @@ def test_packed_npu_ipc_producer_dtype_name_extraction():
                 iterator=iter(tensors),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
     assert len(chunks) == 1
@@ -799,7 +800,7 @@ def test_packed_npu_ipc_producer_post_iter_func_transforms_tensor():
                 iterator=iter([("w", original)]),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1] * 3,
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
 
@@ -822,7 +823,7 @@ def test_packed_npu_ipc_producer_handles_multiple_tensors_one_chunk():
                 iterator=iter([("a", a), ("b", b)]),
                 npu_uuid="node-0",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
 
@@ -845,7 +846,7 @@ def test_packed_npu_ipc_producer_ipc_handle_key_matches_npu_uuid():
                 iterator=iter([("w", torch.zeros(4, dtype=torch.float32))]),
                 npu_uuid="physical-npu-7",
                 post_iter_func=lambda item: item[1],
-                buffer_size_bytes=DEFAULT_PACKED_BUFFER_SIZE_BYTES,
+                buffer_size_bytes=_SMALL_IPC_BUFFER_BYTES,
             )
         )
 
