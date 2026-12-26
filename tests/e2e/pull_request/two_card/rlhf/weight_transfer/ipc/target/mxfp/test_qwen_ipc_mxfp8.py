@@ -16,13 +16,16 @@ from vllm_ascend.utils import is_950
 
 @pytest.mark.skipif(not is_950(), reason="MXFP weight transfer requires Ascend 950")
 @pytest.mark.parametrize(
-    ("case", "packed", "reload_mode"),
+    ("case", "packed", "reload_mode", "update_sequence"),
     pytest_model_cases(
         backend="npu_ipc",
         model_cases=(QWEN35_W8A8_MXFP_CASE,),
         packed_modes=(False, True),
         reload_modes=("direct",),
+        update_sequence=(0, 0),
     ),
 )
-def test_npu_ipc_quant_weight_transfer(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
+def test_npu_ipc_quant_weight_transfer(
+    case: WeightUpdateModelCase, packed: bool, reload_mode: str, update_sequence: tuple[int, ...]
+):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode, update_sequence=update_sequence)

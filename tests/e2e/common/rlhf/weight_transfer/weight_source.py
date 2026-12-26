@@ -32,6 +32,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from abc import abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
@@ -182,7 +183,23 @@ def _parameter_seed(name: str, payload_seed: int) -> int:
     return int.from_bytes(digest[:8], "little") % (2**63 - 1)
 
 
-class _SyntheticWeightSource(WeightSource):
+class SyntheticWeightSource(WeightSource):
+    """A seeded payload that can also be loaded from a cold-start checkpoint."""
+
+    def __init__(self, case: WeightUpdateModelCase, *, seed: int) -> None:
+        self._case = case
+        self.seed = seed
+
+    @property
+    def case_id(self) -> str:
+        return self._case.id
+
+    @abstractmethod
+    def write_checkpoint(self, directory: str | Path) -> None:
+        """Write a cold-load checkpoint for the currently selected seed."""
+
+
+class _SampledWeightSource(SyntheticWeightSource):
     """Cache the layout, but generate fresh tensors for each checkpoint or update."""
 
     _metadata: list[ParamMeta]
@@ -194,15 +211,10 @@ class _SyntheticWeightSource(WeightSource):
     _fixed_values: tuple[tuple[str, float], ...] = ()
 
     def __init__(self, case: WeightUpdateModelCase, device: torch.device, *, seed: int = FIXED_WEIGHT_SEED) -> None:
-        self._case = case
+        super().__init__(case, seed=seed)
         self._materialization_device = device
         self._sample_device = torch.device("cpu") if self._sample_on_cpu else device
-        self.seed = seed
         self._buffer_values: dict[str, torch.Tensor] = {}
-
-    @property
-    def case_id(self) -> str:
-        return self._case.id
 
     # WeightSource requires a cached property so every pass sees the same layout.
     @cached_property
@@ -286,7 +298,7 @@ class _SyntheticWeightSource(WeightSource):
             yield name, tensor.to(self._transfer_device)
 
 
-class FixedRandomWeightSource(_SyntheticWeightSource):
+class FixedRandomWeightSource(_SampledWeightSource):
     """Generate every reduced-model parameter deterministically on demand.
 
     A Transformers meta model or a shape adapter provides the checkpoint
@@ -499,7 +511,7 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-class MXFPWeightSource(WeightSource):
+class MXFPWeightSource(SyntheticWeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
     The case selects the export scheme. The same iterator writes the
@@ -514,9 +526,7 @@ class MXFPWeightSource(WeightSource):
         seed: int = FIXED_WEIGHT_SEED,
         scheme: MXQuantScheme = MXFP8_SCHEME,
     ) -> None:
-        self._case = case
-        self.case_id = case.id
-        self.seed = seed
+        super().__init__(case, seed=seed)
         self._scheme = scheme
         self._bf16 = FixedRandomWeightSource(case, device, seed=seed)
         self.quantized_weights: set[str] = set()
@@ -928,7 +938,7 @@ def _dsv41_fetch_header(shard: str, model: str) -> dict:
     return header
 
 
-class DeepseekV41WeightSource(_SyntheticWeightSource):
+class DeepseekV41WeightSource(_SampledWeightSource):
     """Generate the reduced V4.1 payload's tensors deterministically on demand.
 
     Checkpoint headers supply names and shapes. The case limits layer and
@@ -1089,7 +1099,7 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
     return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
 
 
-class Step5WeightSource(_SyntheticWeightSource):
+class Step5WeightSource(_SampledWeightSource):
     """Generate identical CPU-sampled weights for startup loading and IPC."""
 
     _sample_on_cpu = True
@@ -1131,7 +1141,7 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
-def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
     """Build the payload source a case declares, or the default random one.
 
     All sources expose an ordered list of ``ParamMeta`` objects through the
@@ -1143,7 +1153,7 @@ def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> Wei
 
 
 @contextlib.contextmanager
-def dummy_startup_config(source: WeightSource) -> Iterator[str | None]:
+def dummy_startup_config(source: SyntheticWeightSource) -> Iterator[str | None]:
     """Expose any extra loader configuration without generating checkpoint tensors."""
     write_config = getattr(source, "write_model_config", None)
     if write_config is None:
@@ -1155,7 +1165,7 @@ def dummy_startup_config(source: WeightSource) -> Iterator[str | None]:
 
 
 @contextlib.contextmanager
-def fixed_startup_checkpoint(source: WeightSource) -> Iterator[str]:
+def fixed_startup_checkpoint(source: SyntheticWeightSource) -> Iterator[str]:
     """Expose the source's payload as a throwaway startup-load checkpoint."""
     with tempfile.TemporaryDirectory(prefix=f"fixed-startup-{source.case_id}-") as directory:
         source.write_checkpoint(directory)
